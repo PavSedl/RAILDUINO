@@ -21,7 +21,7 @@
    commands:
      rgb led command :               rail1 led2 rgb 255000127    // lowest byte is red color 0-255
      dim led command:                rail1 led5 dim 255           // dimming function 0-255
-     blk led command:                rail1 led1 blk 255           // blink function 0-255
+     blk led command:                rail1 led1 blk 500           // breathing, half period in ms 0-9999 (full cycle = 2 x value), 0 = steady
      analog output:                  rail1 ao2 255                // 0-255 = 0-10V
      reset command:                  rail1 rst                    
    default scan cycles:
@@ -36,14 +36,14 @@
           0                          rgb output 1 - red color
           1                          rgb output 1 - green color
           2                          rgb output 1 - blue color
-          3                          rgb output 1 - blink cycle value
-          4                          rgb output 1 - brightness value
+          3                          rgb output 1 - brightness value (dim)
+          4                          rgb output 1 - blink half period in ms (blk)
           ...
           85                         rgb output 16 - red color
           86                         rgb output 16 - green color
           87                         rgb output 16 - blue color
-          88                         rgb output 16 - blink cycle value
-          89                         rgb output 16 - brightness value
+          88                         rgb output 16 - brightness value (dim)
+          89                         rgb output 16 - blink half period in ms (blk)
           
           90                         analog output 1 - pwm value  0-255
           ...
@@ -576,10 +576,16 @@ void sendMsg(String message) {
 void setLedsShow() {
     for (int i = 0; i < numOfLEDControllers; i++) {
        fill_solid(leds, 1,  CRGB( Mb.MbData[rgbOutFirstByte + i*5], Mb.MbData[rgbOutFirstByte + i*5 + 1], Mb.MbData[rgbOutFirstByte + i*5 + 2]));
-       if (Mb.MbData[rgbOutFirstByte + i * 5 + 4] > 0) { 
-          FastLED[i].showLeds((exp(sin(millis()/(float)Mb.MbData[rgbOutFirstByte + i * 5 + 4]*PI)) - 0.36787944) * 108.0 * Mb.MbData[rgbOutFirstByte + i * 5 + 3] / 255);
+       uint16_t blk = Mb.MbData[rgbOutFirstByte + i * 5 + 4];
+       uint8_t dim = Mb.MbData[rgbOutFirstByte + i * 5 + 3];
+       if (blk > 0) {
+          // Phase within one cycle only: millis() itself must not be converted to float,
+          // on AVR float has a 24-bit mantissa and the breathing gets choppy after days of uptime.
+          uint32_t period = 2UL * blk;
+          uint8_t phase = (millis() % period) * 256UL / period;
+          FastLED[i].showLeds(scale8(dim8_video(cubicwave8(phase)), dim));
        } else {
-          FastLED[i].showLeds(Mb.MbData[rgbOutFirstByte + i * 5 + 3]);
+          FastLED[i].showLeds(dim);
        }
     }
 }

@@ -27,6 +27,8 @@
    default scan cycles:
      1wire cycle:                    30000 ms
      heart beat cycle(only RS485):   60000 ms
+     LAN check (gateway ping):       10000 ms    // Ethernet module re-initialized after 3 failed pings in a row
+   watchdog: 8 s, the board restarts when the main loop gets stuck
 
    MODBUS TCP commands: FC1 - FC16
    MODBUS RTU commands: FC3, FC6, FC16
@@ -86,6 +88,8 @@
 #include <EthernetUdp.h>
 #include <MgsModbus.h>
 #include <FastLED.h>
+#include <utility/w5100.h>
+#include <avr/wdt.h>
 
 byte mac[] = {0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0};
 unsigned int listenPort = 44444;
@@ -181,6 +185,17 @@ Timer oneWireTimer;
 Timer oneWireSubTimer;
 Timer analogTimer;
 Timer heartBeatTimer;
+Timer checkEthernetTimer;
+
+// Ethernet robustness (ported from Railduino FW 2.1)
+#define dhcpTimeout 3000         // DHCP request timeout (ms) - must stay well below watchdog time (8 s)
+#define dhcpResponseTimeout 1500 // DHCP response timeout (ms)
+#define dhcpRetryDelay 60000     // Delay between DHCP retries after failure (ms)
+#define checkEthernetCycle 10000 // LAN check (gateway ping) cycle (ms)
+#define pingTimeout 1000         // Gateway ping reply timeout (ms)
+#define pingFailLimit 3          // Failed gateway pings in a row before Ethernet module re-init
+bool dhcpSuccess = false;
+IPAddress ethIP, ethSubnet, ethGateway, ethDns; // last known IP configuration (restored after re-init)
 
 MgsModbus Mb;
 
@@ -198,6 +213,9 @@ float voltDS2438_1, voltDS2438_2;
 float currDS2438_1, currDS2438_2;
 
 void setup() {
+    // Watchdog stays enabled after a watchdog reset - disable it until setup is done
+    MCUSR = 0;
+    wdt_disable();
 
     memset(Mb.MbData, 0, sizeof(Mb.MbData));
     
@@ -268,11 +286,18 @@ void setup() {
     if (ethOn) {
       mac[5] = (0xED + boardAddress);
       listenIpAddress = IPAddress(192, 168, 150, 150 + boardAddress);
-      if (Ethernet.begin(mac) == 0)
-      {
-        dbgln("Failed to configure Ethernet using DHCP, using Static Mode");
+      // Short DHCP timeouts instead of the default 60 s: with the watchdog on, the main loop must not block
+      // for long, and DHCP renewal in IPrenew() uses the same timeouts.
+      for (int i = 0; i < 3 && !dhcpSuccess; i++) {
+        dhcpSuccess = Ethernet.begin(mac, dhcpTimeout, dhcpResponseTimeout);
+      }
+      if (dhcpSuccess) {
+        saveEthConfig();
+      } else {
+        dbgln("Failed to configure Ethernet using DHCP, using Static Mode, DHCP retried in background");
         Ethernet.begin(mac, listenIpAddress);
       }
+      checkEthernetTimer.sleep(checkEthernetCycle);
          
       udpRecv.begin(listenPort);
       udpSend.begin(sendPort);
@@ -298,9 +323,13 @@ void setup() {
     dbgln(boardAddressStr);
 
     lookUpSensors();
+
+    wdt_enable(WDTO_8S);
 }
 
 void loop() {
+
+    wdt_reset();
     
     processCommands();
     
@@ -312,7 +341,14 @@ void loop() {
 
     setAnaOut();
        
-    if (ethOn) {Mb.MbsRun(); IPrenew();}
+    if (ethOn) {
+      Mb.MbsRun();
+      IPrenew();
+      if (checkEthernetTimer.isOver()) {
+        checkEthernet();
+        checkEthernetTimer.sleep(checkEthernetCycle);
+      }
+    }
 
     if (rtuOn) {modbus_update(); heartBeat();}   
 
@@ -320,18 +356,172 @@ void loop() {
 
 void (* resetFunc) (void) = 0; 
 
+// Maintain Ethernet connection - DHCP lease renewal and retries (each attempt blocks up to dhcpTimeout).
+// The default 60 s DHCP timeout used to freeze the whole board (LEDs, commands) while the DHCP server was down.
 void IPrenew()
 {
+  static unsigned long nextMaintain = 0;
+  if ((long)(millis() - nextMaintain) < 0) return;
+  nextMaintain = millis() + 1000;
+  wdt_reset();
   byte rtnVal = Ethernet.maintain();
   switch(rtnVal) {
-       case 1: dbgln(F("DHCP renew fail"));        
+       case 1: dbgln(F("DHCP renew fail"));
+               nextMaintain = millis() + dhcpRetryDelay;
                break;
-       case 2: dbgln(F("DHCP renew ok"));        
+       case 2: dbgln(F("DHCP renew ok"));
+               dhcpSuccess = true;
+               saveEthConfig();
                break;
-       case 3: dbgln(F("DHCP rebind fail"));        
+       case 3: dbgln(F("DHCP rebind fail"));
+               nextMaintain = millis() + dhcpRetryDelay;
                break;
-       case 4: dbgln(F("DHCP rebind ok"));        
-               break; 
+       case 4: dbgln(F("DHCP rebind ok"));
+               dhcpSuccess = true;
+               saveEthConfig();
+               break;
+  }
+}
+
+// Store current IP configuration for restoring after Ethernet module re-init
+void saveEthConfig()
+{
+  ethIP = Ethernet.localIP();
+  ethSubnet = Ethernet.subnetMask();
+  ethGateway = Ethernet.gatewayIP();
+  ethDns = Ethernet.dnsServerIP();
+}
+
+// Re-initialize Ethernet module and restore last known IP configuration (LED and output states are kept).
+// FW 2.1 pulses the module reset pin (D4) - the LED board wiring of that pin is not confirmed,
+// so a software reset of the W5100 is used instead (MR register, socket buffers stay at the default 2 kB).
+void resetEthernetModule()
+{
+  udpRecv.stop();
+  udpSend.stop();
+  if (W5100.getChip() == 51) {
+    SPI.beginTransaction(SPI_ETHERNET_SETTINGS);
+    W5100.writeMR(0x80);
+    for (byte i = 0; i < 20 && W5100.readMR() != 0; i++) delay(1);
+    SPI.endTransaction();
+  }
+  Ethernet.begin(mac, ethIP, ethDns, ethGateway, ethSubnet);
+  udpRecv.begin(listenPort);
+  udpSend.begin(sendPort);
+  dbgln(F("Ethernet module re-initialized"));
+}
+
+// Copy data to (tx) or from (rx) socket buffer of W5x00 chip, handles circular buffer wrap
+void w5xBufferCopy(uint8_t s, uint16_t ptr, uint8_t *buf, uint16_t len, bool tx)
+{
+  uint16_t offset = ptr & W5100.SMASK;
+  uint16_t base = tx ? W5100.SBASE(s) : W5100.RBASE(s);
+  uint16_t first = (W5100.hasOffsetAddressMapping() || offset + len <= W5100.SSIZE) ? len : W5100.SSIZE - offset;
+  if (tx) W5100.write(base + offset, buf, first); else W5100.read(base + offset, buf, first);
+  if (first < len) {
+    if (tx) W5100.write(base, buf + first, len - first); else W5100.read(base, buf + first, len - first);
+  }
+}
+
+// Find a free (closed) socket of W5x00 chip, returns MAX_SOCK_NUM if all are in use
+uint8_t findFreeSocket()
+{
+  uint8_t maxSock = (W5100.getChip() == 51) ? 4 : MAX_SOCK_NUM;
+  uint8_t s;
+  SPI.beginTransaction(SPI_ETHERNET_SETTINGS);
+  for (s = 0; s < maxSock; s++) {
+    if (W5100.readSnSR(s) == SnSR::CLOSED) break;
+  }
+  SPI.endTransaction();
+  return s < maxSock ? s : MAX_SOCK_NUM;
+}
+
+// Send ICMP echo request (ping) to the gateway via raw socket, returns true if echo reply arrives in time
+// (same as FW 2.1)
+bool pingGateway()
+{
+  static uint16_t pingSeq = 0;
+  bool replied = false;
+
+  // W5100 has only 4 sockets - if all are in use, close UDP receiver for the time of the ping
+  bool udpRecvClosed = false;
+  uint8_t s = findFreeSocket();
+  if (s == MAX_SOCK_NUM) {
+    udpRecv.stop();
+    udpRecvClosed = true;
+    s = findFreeSocket();
+  }
+  if (s == MAX_SOCK_NUM) { // still no free socket - skip this check
+    dbgln(F("Gateway ping skipped - no free socket"));
+    if (udpRecvClosed) udpRecv.begin(listenPort);
+    return true;
+  }
+
+  SPI.beginTransaction(SPI_ETHERNET_SETTINGS);
+  W5100.writeSnMR(s, SnMR::IPRAW);
+  W5100.writeSnPROTO(s, IPPROTO::ICMP);
+  W5100.writeSnIR(s, 0xFF);
+  W5100.execCmdSn(s, Sock_OPEN);
+
+  // ICMP echo request: type 8, code 0, checksum, identifier "RD", sequence, payload
+  pingSeq++;
+  uint8_t packet[12] = {8, 0, 0, 0, 'R', 'D', (uint8_t)(pingSeq >> 8), (uint8_t)pingSeq, 'p', 'i', 'n', 'g'};
+  uint32_t sum = 0;
+  for (byte i = 0; i < sizeof(packet); i += 2) sum += ((uint16_t)packet[i] << 8) | packet[i + 1];
+  while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+  sum = ~sum;
+  packet[2] = sum >> 8;
+  packet[3] = sum & 0xFF;
+
+  uint8_t gw[4] = {ethGateway[0], ethGateway[1], ethGateway[2], ethGateway[3]};
+  W5100.writeSnDIPR(s, gw);
+  uint16_t txPtr = W5100.readSnTX_WR(s);
+  w5xBufferCopy(s, txPtr, packet, sizeof(packet), true);
+  W5100.writeSnTX_WR(s, txPtr + sizeof(packet));
+  W5100.execCmdSn(s, Sock_SEND);
+
+  unsigned long start = millis();
+  while (!replied && millis() - start < pingTimeout) {
+    if (W5100.readSnIR(s) & SnIR::TIMEOUT) break; // gateway did not answer ARP
+    if (W5100.readSnRX_RSR(s) < 6) continue;
+    // Received packet: 4 bytes source IP + 2 bytes length + ICMP message
+    uint16_t rxPtr = W5100.readSnRX_RD(s);
+    uint8_t reply[6 + sizeof(packet)];
+    w5xBufferCopy(s, rxPtr, reply, sizeof(reply), false);
+    uint16_t len = ((uint16_t)reply[4] << 8) | reply[5];
+    replied = len >= 8 && reply[6] == 0 && reply[10] == 'R' && reply[11] == 'D' && reply[12] == packet[6] && reply[13] == packet[7];
+    W5100.writeSnRX_RD(s, rxPtr + 6 + len);
+    W5100.execCmdSn(s, Sock_RECV);
+  }
+  W5100.execCmdSn(s, Sock_CLOSE);
+  W5100.writeSnIR(s, 0xFF);
+  SPI.endTransaction();
+  if (udpRecvClosed) udpRecv.begin(listenPort);
+  return replied;
+}
+
+// Check the Ethernet module - ping the gateway, re-initialize the module after repeated failures
+void checkEthernet()
+{
+  static byte pingFailCount = 0;
+  if (!dhcpSuccess) return; // no IP yet, DHCP retries are handled by IPrenew()
+  if (Ethernet.localIP()[0] == 0) { // module lost its configuration (spontaneous reset)
+    dbgln(F("Ethernet module lost configuration, re-initializing."));
+    resetEthernetModule();
+    pingFailCount = 0;
+    return;
+  }
+  saveEthConfig();
+  if (pingGateway()) {
+    pingFailCount = 0;
+    return;
+  }
+  pingFailCount++;
+  dbgln("Gateway ping failed: " + String(pingFailCount));
+  if (pingFailCount >= pingFailLimit) {
+    dbgln(F("Gateway unreachable, re-initializing Ethernet module."));
+    resetEthernetModule();
+    pingFailCount = 0;
   }
 }
 
@@ -378,8 +568,10 @@ String oneWireAddressToString(byte addr[]) {
 void lookUpSensors(){
   for (int i = 0; i < 2; i++) {
     byte j=0, k=0, l=0, m=0;
-    while ((j <= maxSensors) && (ds[i].search(sensors[j]))){
-      if (!OneWire::crc8(sensors[j], 7) != sensors[j][7]){
+    // j < maxSensors: sensors[] has maxSensors rows, "<=" wrote past its end with 11+ devices on the bus
+    while ((j < maxSensors) && (ds[i].search(sensors[j]))){
+      // "!crc8(...) != x" compared 0/1 with the CRC byte, so almost every address passed the check
+      if (OneWire::crc8(sensors[j], 7) == sensors[j][7]){
           if (sensors[j][0] == 38){
             for (l=0;l<8;l++){ sensors2438[i][k][l]=sensors[j][l]; }  
             k++;  
@@ -425,9 +617,10 @@ float dsreadtemp(OneWire ow, byte addr[8]) {
   ow.reset();
   ow.select(addr);
   ow.write(0xBE);         
-  for ( i = 0; i < 9; i++) { 
+  for ( i = 0; i < 9; i++) {
     data[i] = ow.read();
   }
+  if (OneWire::crc8(data, 8) != data[8]) return NAN; // read error (noise, sensor disconnected)
 
   int16_t TReading = (data[1] << 8) | data[0];  
   celsius = 0.0625 * TReading;
@@ -512,12 +705,20 @@ void processOnewire() {
      if (!oneWireSubTimer.isOver()) {
         return;
      }
-      if ((oneWireCnt < DS18B20count[0])){  
-           Mb.MbData[oneWireDS18B20Byte + oneWireCnt] = dsreadtemp(ds[0],sensors18B20[0][oneWireCnt])*100; 
-           sendMsg("1w1 " + oneWireAddressToString(sensors18B20[0][oneWireCnt]) + " " + String(dsreadtemp(ds[0],sensors18B20[0][oneWireCnt]), 2));
+      if ((oneWireCnt < DS18B20count[0])){
+           // read once - the value sent over UDP and the one in Modbus must be the same reading
+           float temp = dsreadtemp(ds[0],sensors18B20[0][oneWireCnt]);
+           if (!isnan(temp)) {
+             Mb.MbData[oneWireDS18B20Byte + oneWireCnt] = temp*100;
+             sendMsg("1w1 " + oneWireAddressToString(sensors18B20[0][oneWireCnt]) + " " + String(temp, 2));
+           } else {
+             dbgln("1-wire read error: " + oneWireAddressToString(sensors18B20[0][oneWireCnt]));
+           }
            oneWireCnt++;
       } else {
-        oneWireState = 0;
+        // continue with DS18B20 on bus 2 (states 5 and 6), they were never read before
+        oneWireCnt = 0;
+        oneWireState++;
       }
      break;
    case 5:
@@ -536,9 +737,14 @@ void processOnewire() {
      if (!oneWireSubTimer.isOver()) {
         return;
      }
-      if ((oneWireCnt < DS18B20count[1])){  
-           Mb.MbData[oneWireDS18B20Byte + maxSensors + oneWireCnt] = dsreadtemp(ds[1],sensors18B20[1][oneWireCnt])*100; 
-           sendMsg("1w2 " + oneWireAddressToString(sensors18B20[1][oneWireCnt]) + " " + String(dsreadtemp(ds[1],sensors18B20[1][oneWireCnt]), 2));
+      if ((oneWireCnt < DS18B20count[1])){
+           float temp = dsreadtemp(ds[1],sensors18B20[1][oneWireCnt]);
+           if (!isnan(temp)) {
+             Mb.MbData[oneWireDS18B20Byte + maxSensors + oneWireCnt] = temp*100;
+             sendMsg("1w2 " + oneWireAddressToString(sensors18B20[1][oneWireCnt]) + " " + String(temp, 2));
+           } else {
+             dbgln("1-wire read error: " + oneWireAddressToString(sensors18B20[1][oneWireCnt]));
+           }
          oneWireCnt++;
       } else {
         oneWireState = 0;
@@ -648,14 +854,16 @@ void processCommands() {
                   Mb.MbData[rgbOutFirstByte + i * 5 + 2] = blue;
                   dbgln("Writing to LED output " + String(i + 1) + " RGB value " + String(red) + " " + String(green) + " " + String(blue));
                  } else if (ledCmdStr == ledCmdsStr[1]) {  // dim command
-                  String ledDimVal = cmd.substring(ledStr.length() + 6, ledStr.length() + 10);
+                  // value = rest of the command (same parsing as blk)
+                  String ledDimVal = cmd.substring(ledStr.length() + 6);
                   ledDimVal.trim();
-                  Mb.MbData[rgbOutFirstByte + i * 5 + 3] = ledDimVal.toInt();
+                  Mb.MbData[rgbOutFirstByte + i * 5 + 3] = constrain(ledDimVal.toInt(), 0, 255);
                   dbgln("Writing to LED output " + String(i + 1) + " DIM value " + String(Mb.MbData[rgbOutFirstByte + i * 5 + 3]));
                 } else if (ledCmdStr == ledCmdsStr[2]) {  // blink command
-                  String ledBlkVal = cmd.substring(ledStr.length() + 6, ledStr.length() + 10);
+                  // value = rest of the command: the fixed end index cut the 4th digit on led10 - led16 ("led12 blk 1000" set 100 ms)
+                  String ledBlkVal = cmd.substring(ledStr.length() + 6);
                   ledBlkVal.trim();
-                  Mb.MbData[rgbOutFirstByte + i * 5 + 4] = ledBlkVal.toInt();
+                  Mb.MbData[rgbOutFirstByte + i * 5 + 4] = constrain(ledBlkVal.toInt(), 0, 9999);
                   dbgln("Writing to LED output " + String(i + 1) + " BLINK cycle value " + String(Mb.MbData[rgbOutFirstByte + i * 5 + 4]) + " ms");
                 } 
                } 
@@ -671,6 +879,10 @@ void processCommands() {
                     dbgln("Writing to analog output " + String(i+1) + " value " + String(anaOutValue.toInt()));
                 } 
             }
+        } else if (cmd.startsWith(rstStr)) {
+            // documented in the header but was not implemented (same as FW 2.1)
+            dbgln("Reset command received");
+            resetFunc();
         } 
         digitalWrite(ledPins[1],LOW);
       }

@@ -378,8 +378,10 @@ String oneWireAddressToString(byte addr[]) {
 void lookUpSensors(){
   for (int i = 0; i < 2; i++) {
     byte j=0, k=0, l=0, m=0;
-    while ((j <= maxSensors) && (ds[i].search(sensors[j]))){
-      if (!OneWire::crc8(sensors[j], 7) != sensors[j][7]){
+    // j < maxSensors: sensors[] has maxSensors rows, "<=" wrote past its end with 11+ devices on the bus
+    while ((j < maxSensors) && (ds[i].search(sensors[j]))){
+      // "!crc8(...) != x" compared 0/1 with the CRC byte, so almost every address passed the check
+      if (OneWire::crc8(sensors[j], 7) == sensors[j][7]){
           if (sensors[j][0] == 38){
             for (l=0;l<8;l++){ sensors2438[i][k][l]=sensors[j][l]; }  
             k++;  
@@ -425,9 +427,10 @@ float dsreadtemp(OneWire ow, byte addr[8]) {
   ow.reset();
   ow.select(addr);
   ow.write(0xBE);         
-  for ( i = 0; i < 9; i++) { 
+  for ( i = 0; i < 9; i++) {
     data[i] = ow.read();
   }
+  if (OneWire::crc8(data, 8) != data[8]) return NAN; // read error (noise, sensor disconnected)
 
   int16_t TReading = (data[1] << 8) | data[0];  
   celsius = 0.0625 * TReading;
@@ -512,12 +515,20 @@ void processOnewire() {
      if (!oneWireSubTimer.isOver()) {
         return;
      }
-      if ((oneWireCnt < DS18B20count[0])){  
-           Mb.MbData[oneWireDS18B20Byte + oneWireCnt] = dsreadtemp(ds[0],sensors18B20[0][oneWireCnt])*100; 
-           sendMsg("1w1 " + oneWireAddressToString(sensors18B20[0][oneWireCnt]) + " " + String(dsreadtemp(ds[0],sensors18B20[0][oneWireCnt]), 2));
+      if ((oneWireCnt < DS18B20count[0])){
+           // read once - the value sent over UDP and the one in Modbus must be the same reading
+           float temp = dsreadtemp(ds[0],sensors18B20[0][oneWireCnt]);
+           if (!isnan(temp)) {
+             Mb.MbData[oneWireDS18B20Byte + oneWireCnt] = temp*100;
+             sendMsg("1w1 " + oneWireAddressToString(sensors18B20[0][oneWireCnt]) + " " + String(temp, 2));
+           } else {
+             dbgln("1-wire read error: " + oneWireAddressToString(sensors18B20[0][oneWireCnt]));
+           }
            oneWireCnt++;
       } else {
-        oneWireState = 0;
+        // continue with DS18B20 on bus 2 (states 5 and 6), they were never read before
+        oneWireCnt = 0;
+        oneWireState++;
       }
      break;
    case 5:
@@ -536,9 +547,14 @@ void processOnewire() {
      if (!oneWireSubTimer.isOver()) {
         return;
      }
-      if ((oneWireCnt < DS18B20count[1])){  
-           Mb.MbData[oneWireDS18B20Byte + maxSensors + oneWireCnt] = dsreadtemp(ds[1],sensors18B20[1][oneWireCnt])*100; 
-           sendMsg("1w2 " + oneWireAddressToString(sensors18B20[1][oneWireCnt]) + " " + String(dsreadtemp(ds[1],sensors18B20[1][oneWireCnt]), 2));
+      if ((oneWireCnt < DS18B20count[1])){
+           float temp = dsreadtemp(ds[1],sensors18B20[1][oneWireCnt]);
+           if (!isnan(temp)) {
+             Mb.MbData[oneWireDS18B20Byte + maxSensors + oneWireCnt] = temp*100;
+             sendMsg("1w2 " + oneWireAddressToString(sensors18B20[1][oneWireCnt]) + " " + String(temp, 2));
+           } else {
+             dbgln("1-wire read error: " + oneWireAddressToString(sensors18B20[1][oneWireCnt]));
+           }
          oneWireCnt++;
       } else {
         oneWireState = 0;

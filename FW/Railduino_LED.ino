@@ -854,14 +854,16 @@ void processCommands() {
                   Mb.MbData[rgbOutFirstByte + i * 5 + 2] = blue;
                   dbgln("Writing to LED output " + String(i + 1) + " RGB value " + String(red) + " " + String(green) + " " + String(blue));
                  } else if (ledCmdStr == ledCmdsStr[1]) {  // dim command
-                  String ledDimVal = cmd.substring(ledStr.length() + 6, ledStr.length() + 10);
+                  // value = rest of the command (same parsing as blk)
+                  String ledDimVal = cmd.substring(ledStr.length() + 6);
                   ledDimVal.trim();
-                  Mb.MbData[rgbOutFirstByte + i * 5 + 3] = ledDimVal.toInt();
+                  Mb.MbData[rgbOutFirstByte + i * 5 + 3] = constrain(ledDimVal.toInt(), 0, 255);
                   dbgln("Writing to LED output " + String(i + 1) + " DIM value " + String(Mb.MbData[rgbOutFirstByte + i * 5 + 3]));
                 } else if (ledCmdStr == ledCmdsStr[2]) {  // blink command
-                  String ledBlkVal = cmd.substring(ledStr.length() + 6, ledStr.length() + 10);
+                  // value = rest of the command: the fixed end index cut the 4th digit on led10 - led16 ("led12 blk 1000" set 100 ms)
+                  String ledBlkVal = cmd.substring(ledStr.length() + 6);
                   ledBlkVal.trim();
-                  Mb.MbData[rgbOutFirstByte + i * 5 + 4] = ledBlkVal.toInt();
+                  Mb.MbData[rgbOutFirstByte + i * 5 + 4] = constrain(ledBlkVal.toInt(), 0, 9999);
                   dbgln("Writing to LED output " + String(i + 1) + " BLINK cycle value " + String(Mb.MbData[rgbOutFirstByte + i * 5 + 4]) + " ms");
                 } 
                } 
@@ -877,6 +879,10 @@ void processCommands() {
                     dbgln("Writing to analog output " + String(i+1) + " value " + String(anaOutValue.toInt()));
                 } 
             }
+        } else if (cmd.startsWith(rstStr)) {
+            // documented in the header but was not implemented (same as FW 2.1)
+            dbgln("Reset command received");
+            resetFunc();
         } 
         digitalWrite(ledPins[1],LOW);
       }
